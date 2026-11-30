@@ -1,0 +1,5 @@
+# Global batch = 6 ranks x 4 clips x 1 update group.
+train:
+  world_size: 6
+  batch_per_rank: 4
+  accumulation: 1

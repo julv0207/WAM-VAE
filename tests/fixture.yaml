@@ -1,0 +1,55 @@
+# Verification only.
+data:
+  samples: 2048
+  train_samples: 2048
+  validation_samples: 2048
+  evaluation_samples: 2048
+spectral:
+  valid_cells: any_sample
+  ffts: [64, 128, 256]
+  decoder_fft: 128
+  hop: 32
+  bands: 4
+  band_dim: 8
+  channels: [4, 8, 8]
+  depths: [1, 1, 1]
+  frequency_convs: [[[3, 1, 1], [3, 2, 1], [3, 1, 1]], [[3, 1, 1], [3, 2, 1], [3, 1, 1]], [[3, 1, 1], [3, 2, 1], [3, 2, 1]]]
+  center_offset: 16
+  periodic: true
+  boundary: zero
+  gain: window_sum
+convnext:
+  parameter_init: torch_native
+  affine_bias: true
+  norm_affine: true
+  norm_eps: 1.0e-05
+wavelet:
+  channels: [4, 8, 8]
+  boundary_pad_samples: 128
+attention:
+  dim: 16
+temporal:
+  hidden: 16
+  latent: 8
+  encoder_depths: [1, 1, 1]
+  decoder_depths: [1, 1, 1]
+loss:
+  resolutions: [[64, 16, 64, 8], [128, 32, 128, 16], [256, 64, 256, 32]]
+  spectral_convergence: 1.0
+  log_magnitude: 1.0
+  linear_magnitude: 0.0
+  epsilon: 1.0e-05
+  kl_channels: mean
+  reduction: example_mean
+train:
+  epochs: 2
+  batch_per_rank: 2
+  warmup_steps: 2
+  world_size: 1
+  accumulation: 4
+  log_every_updates: 1
+runtime:
+  workers: 0
+  checkpoint_spectral: false
+wandb:
+  mode: disabled

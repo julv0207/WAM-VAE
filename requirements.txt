@@ -1,0 +1,7 @@
+numpy
+scipy
+SoundFile
+PyYAML
+torch>=2.4
+ssqueezepy>=0.6.6
+wandb>=0.24.0

@@ -1,0 +1,17 @@
+/prepared/
+/.wam-prep-*/
+/runs/
+/datasets/
+/.local-history/
+wandb/
+*.pt
+*.pth
+*.npy
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.env
+.env.*
+.netrc
+/configs/local*.yaml
