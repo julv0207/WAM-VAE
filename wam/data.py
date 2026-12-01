@@ -148,14 +148,15 @@ class Clips(Dataset):
             if hashlib.sha256(clip).hexdigest() != row["sha256"]:
                 raise ValueError(f"Prepared PCM digest mismatch: {row['path']}")
             self._verified[row["path"]] = stamp
-        last = max(0, n - self.size)
-        start = 0
+        start = self.crop_start(row, epoch)
+        return torch.from_numpy(clip[start:start + self.size])
+
+    def crop_start(self, row, epoch):
+        last = max(0, row["valid"] - self.size)
         if last and self.split == "train":
             key = f"{self.crop_seed}:{epoch}:{row['path']}".encode()
-            start = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big") % (last + 1)
-        elif self.split == "val" and self.validation_crop == "center":
-            start = last // 2
-        return torch.from_numpy(clip[start:start + self.size])
+            return int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big") % (last + 1)
+        return last // 2 if self.split == "val" and self.validation_crop == "center" else 0
 
     def get_at_epoch(self, i, epoch):
         """Return an accepted crop, optionally with the number rejected for this slot."""

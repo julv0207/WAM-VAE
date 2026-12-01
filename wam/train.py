@@ -18,6 +18,7 @@ from .config import choice, parser, read_config, require
 from .data import Clips, loader_options
 from .loss import Objective
 from .model import WAMVAE
+from .numerics import all_ranks_finite, clip_gradients, record_failure
 from .signal import valid_steps
 
 
@@ -45,9 +46,11 @@ def restore_rng(state, device):
     np.random.set_state((kind, np.array(keys, dtype=np.uint32), index, gauss, cached))
 
 
-def loss_terms(network, obj, x, lengths, bf16, sample):
+def loss_terms(network, obj, x, lengths, bf16, sample, trace=None):
     with torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=bf16):
         result = network(x, lengths, sample=sample)
+    if trace is not None and isinstance(result, dict):
+        trace.update({k: result[k].detach() for k in ("mu", "logvar")})
     with torch.autocast(x.device.type, enabled=False):
         return obj(result, x, lengths)
 
@@ -141,6 +144,10 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         opt, mode="min", factor=t["lr_factor"], patience=t["lr_patience"], min_lr=t["min_lr"],
         threshold=t["min_delta"], threshold_mode="abs", cooldown=t["plateau_cooldown"], eps=t["plateau_eps"])
+    limit = t["max_consecutive_skipped_updates"]
+    if type(limit) is not int or limit < 1:
+        raise ValueError("max_consecutive_skipped_updates must be a positive integer")
+    skipped = consecutive = 0
     epoch, steps, bad, best = 0, 0, 0, float("inf")
     path = Path(run_dir)
     checkpoint = path / "last.pt"
@@ -151,6 +158,10 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
     run_id = None
     if resume:
         ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        # Older checkpoints predate the skip policy. All research settings still match exactly.
+        ck["config"]["train"].setdefault("max_consecutive_skipped_updates", limit)
+        skipped = ck.get("skipped_updates", 0)
+        consecutive = ck.get("consecutive_skipped_updates", 0)
         if ck["config"] != cfg or ck["world"] != world or ck["dataset"] != str(Path(dataset).resolve()):
             raise ValueError("Resume requires matching configuration, dataset and world size")
         if ck.get("dataset_fingerprint") != train.fingerprint:
@@ -162,6 +173,8 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
         restore_rng(ck["random_states"][rank], device)
         run_id = ck.get("wandb_run_id")
         del ck
+        if rank == 0:
+            print(json.dumps(dict(resumed_epoch=epoch, completed_updates=steps, skipped_updates=skipped)), flush=True)
     elif rank == 0:
         path.mkdir(parents=True, exist_ok=False)
     run = None
@@ -189,6 +202,8 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
         train.set_epoch(epoch)
         network.train()
         opt.zero_grad(set_to_none=True)
+        traces = []
+        discard_group = False
         examples = 0
         interval_examples = 0
         epoch_accepted = epoch_rejected = 0
@@ -198,22 +213,57 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
             # Count consumed batches only. Worker prefetch can run ahead of training.
             epoch_accepted += len(x)
             epoch_rejected += rejections.sum().item()
-            x, lengths = x.to(device, non_blocking=transfer), lengths.to(device, non_blocking=transfer)
             update = i % t["accumulation"] == 0 or i == len(train_loader)
-            sync = nullcontext() if update or not distributed else network.no_sync()
-            with sync:
-                terms = loss_terms(network, obj, x, lengths, bf16, True)
-                terms["total"].sum().backward()
-            examples += len(x)
-            totals += torch.stack([terms[k].detach().double().sum() for k in LOSS_KEYS])
-            if not update:
+            if discard_group:
+                discard_group = not update
                 continue
-            # DistributedSampler gives all ranks equal sample counts. DDP averages rank gradients.
-            # Normalize by actual examples, including the short final microbatch/group.
-            for param in model.parameters():
-                if param.grad is not None:
-                    param.grad.div_(examples)
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), t["clip_norm"], error_if_nonfinite=True)
+            trace = dict(batch=i, x=x, lengths=lengths, rejections=rejections,
+                         rng=torch.cuda.get_rng_state(device) if device.type == "cuda" else torch.get_rng_state())
+            traces.append(trace)
+            x, lengths = x.to(device, non_blocking=transfer), lengths.to(device, non_blocking=transfer)
+            sync = nullcontext() if update or not distributed else network.no_sync()
+            reason = None
+            with sync:
+                terms = loss_terms(network, obj, x, lengths, bf16, True, trace=trace)
+                trace["losses"] = {k: v.detach() for k, v in terms.items()}
+                if all_ranks_finite(terms, distributed):
+                    terms["total"].sum().backward()
+                else:
+                    reason = "loss"
+            if reason is None:
+                examples += len(x)
+                totals += torch.stack([terms[k].detach().double().sum() for k in LOSS_KEYS])
+                if not update:
+                    continue
+                # DistributedSampler gives each rank the same actual group size.
+                for param in model.parameters():
+                    if param.grad is not None:
+                        param.grad.div_(examples)
+                norm = clip_gradients(model, t["clip_norm"])
+                if not all_ranks_finite({"norm": norm}, distributed):
+                    reason = "gradient"
+            if reason:
+                del terms  # Release the skipped forward graph before the next microbatch.
+                directory = record_failure(path, rank, epoch, i, steps, reason, traces, model,
+                                           train, sampler, t["batch_per_rank"])
+                skipped += 1
+                consecutive += 1
+                if rank == 0:
+                    print(json.dumps(dict(skipped_updates=skipped, reason=reason, evidence=directory,
+                                          epoch=epoch+1, batch=i, completed_updates=steps)), flush=True)
+                    if run is not None:
+                        run.log({"optimizer_update":steps, "train/skipped_updates":skipped,
+                                 "train/consecutive_skipped_updates":consecutive, "train/skip_reason":reason})
+                opt.zero_grad(set_to_none=True)
+                examples = 0
+                totals.zero_()
+                traces.clear()
+                discard_group = not update
+                if consecutive >= limit:
+                    raise FloatingPointError(f"{consecutive} consecutive skipped updates; evidence in {directory}")
+                continue
+            consecutive = 0
+            traces.clear()
             if steps < t["warmup_steps"]:
                 for group in opt.param_groups:
                     group["lr"] = t["lr"] * (steps + 1) / t["warmup_steps"]
@@ -237,7 +287,7 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
                     if run is not None:
                         run.log({"optimizer_update":steps, "train/lr":opt.param_groups[0]["lr"],
                                  "train/grad_norm_before_clip":norm.item(), "train/examples":world*examples,
-                                 "train/clips_per_second":clips_per_second,
+                                 "train/clips_per_second":clips_per_second, "train/skipped_updates":skipped,
                                  "train/input_audio_seconds_per_second":clips_per_second * train.size / cfg["data"]["sample_rate"],
                                  **{f"train/{k}":v for k,v in crop_stats.items()},
                                  **{f"train/{k}":v for k,v in raw.items()},
@@ -249,6 +299,13 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
                 interval_start = time.perf_counter()
             totals.zero_()
             examples = 0
+        # The final accumulation group can be skipped before the regular training log.
+        counts = torch.tensor([epoch_accepted, epoch_rejected], device=device, dtype=torch.int64)
+        if distributed:
+            dist.all_reduce(counts)
+        accepted, rejected = counts.tolist()
+        crop_stats = dict(crop_attempts=accepted + rejected, silence_rejected=rejected,
+                          silence_rejection_rate=rejected / (accepted + rejected))
         metrics = evaluate(model, obj, val_loader, device, distributed, t["validation_latent"] == "sample",
                            bf16, transfer, selection_threshold_dbfs=threshold)
         score = metrics[t["monitor"]]
@@ -265,6 +322,7 @@ def _fit(cfg, dataset, run_dir, resume, device, resources):
         if rank == 0:
             state = dict(config=cfg, model=model.state_dict(), optimizer=opt.state_dict(),
                          scheduler=scheduler.state_dict(), best=best, bad=bad, epoch=epoch, steps=steps,
+                         skipped_updates=skipped, consecutive_skipped_updates=consecutive,
                          metrics=metrics, train_crop_stats=crop_stats, random_states=random_states, wandb_run_id=run_id,
                          world=world, dataset=str(Path(dataset).resolve()), dataset_fingerprint=train.fingerprint,
                          dataset_catalogue=train.catalogue)

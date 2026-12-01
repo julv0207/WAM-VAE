@@ -83,3 +83,9 @@ AdamW의 LR은 10⁻⁴, β는 (0.9, 0.999), weight decay는 10⁻³이다. BF16
 ## 참고 구현
 
 ConvNeXt V1의 블록 구성은 Meta 구현, 복소 스펙트럼 합성은 EAR-VAE2, VAE 학습 및 무음 peak 판정은 Stable Audio Tools를 참고했다. GMW의 복소 계수는 ssqueezepy와 수치 대조했다. [ConvNeXt](https://github.com/facebookresearch/ConvNeXt) · [EAR-VAE2](https://github.com/Eps-Acoustic-Revolution-Lab/EAR_VAE2) · [Stable Audio Tools](https://github.com/Stability-AI/stable-audio-tools) · [ssqueezepy](https://github.com/OverLordGoldDragon/ssqueezepy)
+
+### 비유한 학습 update 처리
+
+각 rank는 backward 전에 예제별 loss를 검사한다. 한 rank에서라도 비유한 값이 나오면 모든 rank가 해당 누적 그룹을 폐기하고 다음 그룹으로 진행한다. Gradient의 FP32 norm이 비유한 경우에는 clipping 전 FP64로 다시 계산한다. FP64 norm이 유한하면 기존 한도 1.0으로 클리핑하고, 비유한 경우에는 해당 update를 제외한다. 제외 시 AdamW와 optimizer update 번호를 유지한다. W&B의 `train/skipped_updates`는 누적 제외 횟수다.
+
+체크포인트 디렉터리의 `numerics/`에 실패 당시 모델 가중치와 rank별 실제 crop, 원본 식별자, 시작 위치, 유효 길이, 예제별 loss, μ·log variance 및 샘플링 직전 난수 상태를 저장한다. 연속 제외 횟수가 `train.max_consecutive_skipped_updates`(기본 3)에 도달하면 진단 자료를 기록하고 중단한다.

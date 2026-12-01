@@ -127,6 +127,7 @@ train:
   world_size: 3
   accumulation: 1
   precision: bf16
+  max_consecutive_skipped_updates: 3
   clip_norm: 1.0
   log_every_updates: 50
 runtime:
